@@ -1,13 +1,17 @@
 package com.example.isoflash
 
 import android.app.PendingIntent
-import android.content.*
+import android.content.Context
+import android.content.Intent
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.jahnen.libaums.core.UsbMassStorageDevice
+import me.jahnen.libaums.core.driver.BlockDeviceDriverFactory
+import me.jahnen.libaums.core.usb.UsbCommunication
 import java.nio.ByteBuffer
+import java.util.Arrays
 
 class UsbWriter(private val ctx: Context) {
 
@@ -15,35 +19,45 @@ class UsbWriter(private val ctx: Context) {
         UsbMassStorageDevice.getMassStorageDevices(ctx).firstOrNull()
 
     fun requestPermission(dev: UsbMassStorageDevice) {
-        val pi = PendingIntent.getBroadcast(ctx, 0, Intent("USB_PERM").setPackage(ctx.packageName),
-            PendingIntent.FLAG_MUTABLE)
+        val pi = PendingIntent.getBroadcast(
+            ctx, 0, Intent("USB_PERM").setPackage(ctx.packageName), PendingIntent.FLAG_MUTABLE
+        )
         (ctx.getSystemService(Context.USB_SERVICE) as UsbManager).requestPermission(dev.usbDevice, pi)
     }
 
-    /** Écriture brute (type "dd") de l'ISO sur la clé. EFFACE TOUTE LA CLÉ. */
     suspend fun write(iso: Uri, dev: UsbMassStorageDevice, onProgress: (Float) -> Unit) =
         withContext(Dispatchers.IO) {
-            dev.init()
-            val bd = dev.blockDevice
+            try { dev.init() } catch (_: Exception) {}
+
+            val f = UsbMassStorageDevice::class.java.getDeclaredField("usbCommunication")
+            f.isAccessible = true
+            val comm = f.get(dev) as UsbCommunication
+
+            val bd = BlockDeviceDriverFactory.createBlockDevice(comm, 0.toByte())
+            bd.init()
             val bs = bd.blockSize
             val total = ctx.contentResolver.openFileDescriptor(iso, "r")!!.use { it.statSize }
             require(total <= bd.blocks * bs) { "Clé trop petite" }
 
-            val chunk = bs * 2048                       // ~1 Mo, multiple de la taille de bloc
+            val chunk = bs * 2048
             val buf = ByteArray(chunk)
             var offset = 0L
             ctx.contentResolver.openInputStream(iso)!!.use { input ->
                 while (true) {
                     var n = 0
-                    while (n < chunk) { val r = input.read(buf, n, chunk - n); if (r < 0) break; n += r }
+                    while (n < chunk) {
+                        val r = input.read(buf, n, chunk - n)
+                        if (r < 0) break
+                        n += r
+                    }
                     if (n <= 0) break
-                    val padded = ((n + bs - 1) / bs) * bs          // aligne sur les blocs
-                    if (padded > n) java.util.Arrays.fill(buf, n, padded, 0)
+                    val padded = ((n + bs - 1) / bs) * bs
+                    if (padded > n) Arrays.fill(buf, n, padded, 0)
                     bd.write(offset / bs, ByteBuffer.wrap(buf, 0, padded))
                     offset += padded
                     onProgress(offset.toFloat() / total)
                 }
             }
-            dev.close()
+            comm.close()
         }
 }
